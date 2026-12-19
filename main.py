@@ -7,7 +7,7 @@ import pandas as pd
 import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
 
@@ -20,9 +20,6 @@ TMDB_API_KEY = os.getenv("TMDB_API_KEY")
 TMDB_BASE = "https://api.themoviedb.org/3"
 TMDB_IMG_500 = "https://image.tmdb.org/t/p/w500"
 
-if not TMDB_API_KEY:
-    # Don't crash import-time in production if you prefer; but for you better fail early:
-    raise RuntimeError("TMDB_API_KEY missing. Put it in .env as TMDB_API_KEY=xxxx")
 
 
 # =========================
@@ -75,7 +72,7 @@ class TMDBMovieDetails(BaseModel):
     release_date: Optional[str] = None
     poster_url: Optional[str] = None
     backdrop_url: Optional[str] = None
-    genres: List[dict] = []
+    genres: List[dict] = Field(default_factory=list)
 
 
 class TFIDFRecItem(BaseModel):
@@ -105,30 +102,28 @@ def make_img_url(path: Optional[str]) -> Optional[str]:
 
 
 async def tmdb_get(path: str, params: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Safe TMDB GET:
-    - Network errors -> 502
-    - TMDB API errors -> 502 with detail
-    """
+    """Call TMDB without including credentials or raw upstream errors in responses."""
+    if not TMDB_API_KEY:
+        raise HTTPException(status_code=503, detail="TMDB is not configured")
     q = dict(params)
     q["api_key"] = TMDB_API_KEY
 
     try:
         async with httpx.AsyncClient(timeout=20) as client:
-            r = await client.get(f"{TMDB_BASE}{path}", params=q)
-    except httpx.RequestError as e:
-        raise HTTPException(
-            status_code=502,
-            detail=f"TMDB request error: {type(e).__name__} | {repr(e)}",
-        )
+            response = await client.get(f"{TMDB_BASE}{path}", params=q)
+    except httpx.RequestError:
+        raise HTTPException(status_code=502, detail="TMDB request failed") from None
 
-    if r.status_code != 200:
-        raise HTTPException(
-            status_code=502, detail=f"TMDB error {r.status_code}: {r.text}"
-        )
+    if response.status_code != 200:
+        raise HTTPException(status_code=502, detail="TMDB returned an error")
 
-    return r.json()
-
+    try:
+        data = response.json()
+    except ValueError:
+        raise HTTPException(status_code=502, detail="TMDB returned an invalid response") from None
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=502, detail="TMDB returned an invalid response")
+    return data
 
 async def tmdb_cards_from_results(
     results: List[dict], limit: int = 20
@@ -234,14 +229,21 @@ def tfidf_recommend_titles(
     if df is None or tfidf_matrix is None:
         raise HTTPException(status_code=500, detail="TF-IDF resources not loaded")
 
+    if top_n < 1:
+        return []
     idx = get_local_idx_by_title(query_title)
+    if idx < 0 or idx >= len(df) or idx >= tfidf_matrix.shape[0]:
+        raise HTTPException(status_code=500, detail="TF-IDF index is inconsistent")
 
     # query vector
     qv = tfidf_matrix[idx]
-    scores = (tfidf_matrix @ qv.T).toarray().ravel()
+    raw_scores = tfidf_matrix @ qv.T
+    if hasattr(raw_scores, "toarray"):
+        raw_scores = raw_scores.toarray()
+    scores = np.asarray(raw_scores).ravel()
 
-    # sort descending
-    order = np.argsort(-scores)
+    # Stable order for equal scores.
+    order = np.argsort(-scores, kind="stable")
 
     out: List[Tuple[str, float]] = []
     for i in order:
@@ -304,8 +306,12 @@ def load_pickles():
     TITLE_TO_IDX = build_title_to_idx_map(indices_obj)
 
     # sanity
-    if df is None or "title" not in df.columns:
+    if not isinstance(df, pd.DataFrame) or "title" not in df.columns:
         raise RuntimeError("df.pkl must contain a DataFrame with a 'title' column")
+    if tfidf_matrix.shape[0] != len(df):
+        raise RuntimeError("TF-IDF matrix and dataset rows must align")
+    if any(idx < 0 or idx >= len(df) for idx in TITLE_TO_IDX.values()):
+        raise RuntimeError("TF-IDF title index contains an invalid row")
 
 
 # =========================
@@ -341,8 +347,8 @@ async def home(
 
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Home route failed: {e}")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Home route failed") from None
 
 
 # ---------- TMDB KEYWORD SEARCH (MULTIPLE RESULTS) ----------
@@ -357,6 +363,9 @@ async def tmdb_search(
       - dropdown suggestions
       - grid results
     """
+    query = query.strip()
+    if not query:
+        raise HTTPException(status_code=422, detail="Search query must not be blank")
     return await tmdb_search_movies(query=query, page=page)
 
 
@@ -392,8 +401,8 @@ async def recommend_genre(
             "page": 1,
         },
     )
-    cards = await tmdb_cards_from_results(discover.get("results", []), limit=limit)
-    return [c for c in cards if c.tmdb_id != tmdb_id]
+    candidates = [m for m in discover.get("results", []) if m.get("id") != tmdb_id]
+    return await tmdb_cards_from_results(candidates, limit=limit)
 
 
 # ---------- TF-IDF ONLY (debug/useful) ----------
@@ -463,10 +472,8 @@ async def search_bundle(
                 "page": 1,
             },
         )
-        cards = await tmdb_cards_from_results(
-            discover.get("results", []), limit=genre_limit
-        )
-        genre_recs = [c for c in cards if c.tmdb_id != details.tmdb_id]
+        candidates = [m for m in discover.get("results", []) if m.get("id") != details.tmdb_id]
+        genre_recs = await tmdb_cards_from_results(candidates, limit=genre_limit)
 
     return SearchBundleResponse(
         query=query,
