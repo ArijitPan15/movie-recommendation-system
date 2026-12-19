@@ -1,10 +1,13 @@
+import os
+from html import escape
+
 import requests
 import streamlit as st
 
 # =============================
 # CONFIG
 # =============================
-API_BASE = "https://movie-rec-466x.onrender.com" or "http://127.0.0.1:8000"
+API_BASE = os.getenv("MOVIE_API_BASE_URL", "https://movie-rec-466x.onrender.com").rstrip("/")
 TMDB_IMG = "https://image.tmdb.org/t/p/w500"
 
 st.set_page_config(page_title="Movie Recommender", page_icon="🎬", layout="wide")
@@ -104,7 +107,7 @@ def poster_grid(cards, cols=6, key_prefix="grid"):
                         goto_details(tmdb_id)
 
                 st.markdown(
-                    f"<div class='movie-title'>{title}</div>", unsafe_allow_html=True
+                    f"<div class='movie-title'>{escape(str(title))}</div>", unsafe_allow_html=True
                 )
 
 
@@ -320,10 +323,10 @@ elif st.session_state.view == "details":
         release = data.get("release_date") or "-"
         genres = ", ".join([g["name"] for g in data.get("genres", [])]) or "-"
         st.markdown(
-            f"<div class='small-muted'>Release: {release}</div>", unsafe_allow_html=True
+            f"<div class='small-muted'>Release: {escape(str(release))}</div>", unsafe_allow_html=True
         )
         st.markdown(
-            f"<div class='small-muted'>Genres: {genres}</div>", unsafe_allow_html=True
+            f"<div class='small-muted'>Genres: {escape(genres)}</div>", unsafe_allow_html=True
         )
         st.markdown("---")
         st.markdown("### Overview")
